@@ -1,0 +1,9 @@
+{
+  "name": "snapgram",
+  "private": true,
+  "scripts": {
+    "start": "npm --prefix mobile start",
+    "android": "npm --prefix mobile run android",
+    "ios": "npm --prefix mobile run ios"
+  }
+}
