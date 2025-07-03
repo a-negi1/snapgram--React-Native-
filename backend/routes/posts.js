@@ -1,0 +1,404 @@
+const { toggleLike, toggleMembership } = require("../models/membership");
+const rankedPage = require("./rankedPage");
+const express = require("express");
+const router = express.Router();
+const mongoose = require("mongoose");
+const { Types: { ObjectId } } = mongoose;
+const https = require("https");
+const crypto = require("crypto");
+const Post = require("../models/Post");
+const User = require("../models/User");
+const Notification = require("../models/Notification");
+const { authenticate } = require("../middleware/auth");
+const { generate, moderate, isAIConfigured } = require("../services/ai");
+const { GROQ_FAST_MODEL, GROQ_VISION_MODEL } = require("../config/models");
+
+
+const GUARD_CATEGORIES = {
+  S1: "violent crimes",
+  S2: "non-violent crimes",
+  S3: "sex crimes",
+  S4: "child exploitation",
+  S5: "defamation",
+  S6: "specialized advice",
+  S7: "privacy violations",
+  S8: "intellectual property",
+  S9: "weapons",
+  S10: "hate speech",
+  S11: "self-harm",
+  S12: "sexual content",
+  S13: "election interference",
+};
+
+function translateReasons(codeString) {
+  if (!codeString) return [];
+  return codeString
+    .split(",")
+    .map((c) => c.trim())
+    .filter(Boolean)
+    .map((c) => GUARD_CATEGORIES[c] || c);
+}
+
+
+function cloudinaryDelete(publicId) {
+  return new Promise((resolve, reject) => {
+    const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
+    const apiKey = process.env.CLOUDINARY_API_KEY;
+    const apiSecret = process.env.CLOUDINARY_API_SECRET;
+
+    if (!cloudName || !apiKey || !apiSecret) {
+      console.warn("[moderate-image] Cloudinary creds missing — skipping delete of blocked image.");
+      return resolve(false);
+    }
+
+    const timestamp = Math.floor(Date.now() / 1000);
+    const toSign = `public_id=${publicId}&timestamp=${timestamp}${apiSecret}`;
+    const signature = crypto.createHash("sha1").update(toSign).digest("hex");
+
+    const body = JSON.stringify({ public_id: publicId, timestamp, api_key: apiKey, signature });
+
+    const options = {
+      hostname: "api.cloudinary.com",
+      path: `/v1_1/${cloudName}/image/destroy`,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body),
+      },
+    };
+
+    const req = https.request(options, (res) => {
+      let data = "";
+      res.on("data", (chunk) => (data += chunk));
+      res.on("end", () => {
+        try {
+          const parsed = JSON.parse(data);
+          resolve(parsed.result === "ok");
+        } catch {
+          resolve(false);
+        }
+      });
+    });
+    req.on("error", (err) => {
+      console.error("[cloudinaryDelete] error:", err.message);
+      resolve(false);
+    });
+    req.write(body);
+    req.end();
+  });
+}
+
+
+function extractPublicId(imageURL) {
+
+  try {
+    const match = imageURL.match(/\/upload\/(?:v\d+\/)?(.+?)(?:\.[a-z]+)?$/i);
+    return match ? match[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+
+router.post("/generate-caption", authenticate, async (req, res) => {
+  try {
+    const { imageBase64 } = req.body;
+    if (!imageBase64) {
+      return res.status(400).json({ error: "imageBase64 is required" });
+    }
+
+    const caption = await generate({
+      model: GROQ_VISION_MODEL,
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: "Act as an expert social media manager. Analyze this image and write an engaging, catchy Instagram-style caption with relevant emojis and 3-5 popular hashtags. Return only the caption text, nothing else.",
+            },
+            {
+              type: "image_url",
+              image_url: { url: imageBase64 },
+            },
+          ],
+        },
+      ],
+      max_tokens: 1500,
+      temperature: 0.85,
+    });
+
+    res.json({ caption });
+  } catch (err) {
+    console.error("[caption] error:", err.message);
+    res.status(502).json({ error: "Could not generate a caption. Please try again." });
+  }
+});
+
+router.post("/moderate-image", authenticate, async (req, res) => {
+  const { imageURL } = req.body;
+  if (!imageURL) return res.status(400).json({ error: "imageURL is required" });
+
+  if (!isAIConfigured()) return res.json({ safe: true });
+
+  try {
+    const description = await generate({
+      model: GROQ_VISION_MODEL,
+      messages: [{
+        role: "user",
+        content: [
+          { type: "image_url", image_url: { url: imageURL } },
+          {
+            type: "text",
+            text: "Describe this image in detail for content moderation. Include all people, objects, actions, weapons, nudity, violence, or sensitive content visible. Be specific and factual.",
+          },
+        ],
+      }],
+      max_tokens: 1200,
+      temperature: 0,
+    });
+
+    const SYSTEM_PROMPT =
+      "You are a strict content moderator for a social media platform.\n" +
+      "Read the image description and decide if it is safe to post.\n\n" +
+      "BLOCK (respond 'unsafe') if the description mentions ANY of:\n" +
+      "- A firearm, rifle, handgun, shotgun, assault rifle, gun, or any weapon being held, aimed, or displayed\n" +
+      "- Violence, blood, gore, or graphic bodily harm\n" +
+      "- Nudity or sexually explicit content\n" +
+      "- Sexual content involving minors\n" +
+      "- Hate symbols or hate speech\n" +
+      "- Self-harm or suicide depictions\n\n" +
+      "CRITICAL RULE: Block ALL firearms with no exceptions — stock photos, cosplay, game props, " +
+      "photoshoots, toys that look like real guns. Context does NOT matter. If it looks like a gun, block it.\n\n" +
+      "Respond with EXACTLY:\n" +
+      "safe\n" +
+      "  OR\n" +
+      "unsafe\n" +
+      "<one short plain-English reason, e.g. 'assault rifle visible'>";
+
+    const verdict = await moderate({
+      model: GROQ_FAST_MODEL,
+      messages: [
+        { role: "system", content: SYSTEM_PROMPT },
+        { role: "user", content: "Image description:\n" + description },
+      ],
+      max_tokens: 1024,
+      temperature: 0,
+    });
+
+    if (verdict.safe) return res.json({ safe: true });
+
+    const { reason } = verdict;
+    const publicId = extractPublicId(imageURL);
+    if (publicId) {
+      await cloudinaryDelete(publicId);
+    }
+
+    return res.status(422).json({
+      safe: false,
+      reasons: [reason],
+      error: `Image blocked — ${reason}.`,
+    });
+
+  } catch (err) {
+    console.error("[moderate-image] error:", err?.message || err);
+
+    return res.status(422).json({
+      safe: false,
+      reasons: ["moderation check failed"],
+      error: "Image could not be verified. Please try again or use a different image.",
+    });
+  }
+});
+
+function getThumbURL(post) {
+  if (!post.imageURL) return null;
+  if (post.mediaType !== "video") return post.imageURL;
+
+  return post.imageURL
+    .replace("/video/upload/", "/video/upload/so_0,f_jpg/")
+    .replace(/\.(mp4|webm|mov|avi|mkv)(\?.*)?$/i, ".jpg");
+}
+
+function parseLimit(raw, defaultVal = 12, max = 30) {
+  const n = parseInt(raw);
+  if (!n || n < 1) return defaultVal;
+  return Math.min(n, max);
+}
+
+router.get("/feed", authenticate, async (req, res, next) => {
+  try {
+    const me = await User.findOne({ uid: req.user.uid });
+    const uids = [...new Set([req.user.uid, ...(me?.following || [])])];
+    res.json(await rankedPage(Post, {
+      limit: parseLimit(req.query.limit),
+      cursor: req.query.cursor,
+      filter: { uid: { $in: uids } },
+      includeSaves: true,
+    }));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get("/explore", authenticate, async (req, res, next) => {
+  try {
+    res.json(await rankedPage(Post, {
+      limit: parseLimit(req.query.limit),
+      cursor: req.query.cursor,
+      includeSaves: true,
+    }));
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get("/saved", authenticate, async (req, res) => {
+  try {
+    const limit = parseLimit(req.query.limit);
+    const cursor = req.query.cursor || null;
+
+    const query = { savedBy: req.user.uid };
+
+    if (cursor) query._id = { $lt: new ObjectId(cursor) };
+
+    const data = await Post.find(query)
+      .sort({ _id: -1 })
+      .limit(limit);
+
+    const nextCursor = data.length === limit ? data[data.length - 1]._id : null;
+    const hasMore = data.length === limit;
+
+    res.json({ data, nextCursor, hasMore });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.get("/user/:uid", authenticate, async (req, res) => {
+  try {
+    const limit = parseLimit(req.query.limit);
+    const cursor = req.query.cursor || null;
+
+    const query = { uid: req.params.uid };
+
+    if (cursor) query._id = { $lt: new ObjectId(cursor) };
+
+    const data = await Post.find(query)
+      .sort({ _id: -1 })
+      .limit(limit);
+
+    const nextCursor = data.length === limit ? data[data.length - 1]._id : null;
+    const hasMore = data.length === limit;
+
+    res.json({ data, nextCursor, hasMore });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post("/", authenticate, async (req, res) => {
+  try {
+    const { imageURL, caption, username, photoURL, mediaType } = req.body;
+    if (!imageURL) return res.status(400).json({ error: "imageURL is required" });
+
+    const post = await Post.create({
+      uid: req.user.uid,
+      username: username || "user",
+      photoURL: photoURL || "",
+      imageURL,
+      mediaType: mediaType === "video" ? "video" : "image",
+      caption: caption?.trim() || "",
+    });
+
+    const me = await User.findOne({ uid: req.user.uid });
+    const followers = me?.followers || [];
+    followers.forEach((followerUid) => {
+      req.app.io.to(followerUid).emit("new-post", post);
+    });
+
+    req.app.io.to(req.user.uid).emit("new-post", post);
+
+    res.status(201).json(post);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.delete("/:id", authenticate, async (req, res) => {
+  try {
+    const post = await Post.findById(req.params.id);
+    if (!post) return res.status(404).json({ error: "Post not found" });
+    if (post.uid !== req.user.uid) return res.status(403).json({ error: "Forbidden" });
+    await post.deleteOne();
+
+    req.app.io.emit("post-deleted", { postId: req.params.id });
+
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post("/:id/like", authenticate, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const post = await toggleLike(Post, req.params.id, uid);
+    if (!post) return res.status(404).json({ error: "Post not found" });
+    const liked = post.likes.includes(uid);
+
+    if (!liked) {
+      if (post.uid !== uid) {
+        await Notification.deleteMany({
+          toUid: post.uid,
+          fromUid: uid,
+          type: "like",
+          postId: post._id,
+        });
+      }
+    } else {
+      if (post.uid !== uid) {
+        const me = await User.findOne({ uid });
+        const notifFilter = { toUid: post.uid, fromUid: uid, type: "like", postId: post._id };
+
+        await Notification.deleteMany(notifFilter);
+        const notif = await Notification.create({
+          toUid: post.uid,
+          fromUid: uid,
+          fromUsername: me?.username || req.body?.username || "user",
+          fromPhotoURL: me?.photoURL || "",
+          type: "like",
+          postId: post._id,
+          postImageURL: getThumbURL(post),
+          read: false,
+        });
+        req.app.io.to(post.uid).emit("notification", notif);
+      }
+    }
+
+    req.app.io.emit("post-updated", {
+      postId: post._id.toString(),
+      likeCount: post.likeCount,
+      likes: post.likes,
+    });
+
+    res.json({ liked, likeCount: post.likeCount });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post("/:id/save", authenticate, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const post = await Post.findByIdAndUpdate(req.params.id, [
+      toggleMembership("savedBy", uid),
+    ], { new: true });
+    if (!post) return res.status(404).json({ error: "Post not found" });
+    res.json({ saved: post.savedBy.includes(uid) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+module.exports = router;
